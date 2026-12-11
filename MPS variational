@@ -1,0 +1,486 @@
+using Distributions, Random, Statistics, LinearAlgebra
+using Printf, Plots, StatsBase
+using Optim
+using BlackBoxOptim
+
+Random.seed!(42)
+
+const D_MPS = 36
+θ_true_mps        = ones(D_MPS) .+ 0.1 * randn(D_MPS)
+θ_true_mps[1:5] .= 0.8
+
+const sharp_dims_mps = 1:8
+const flat_dims_mps  = 9:D_MPS
+const σ_sim_noise    = 0.05
+
+function logpost_mps(θ::Vector{Float64}; noisy::Bool=true)
+    lp = 0.0
+    for j in sharp_dims_mps
+        lp += logpdf(Normal(θ_true_mps[j], 0.5), θ[j])
+    end
+    for j in flat_dims_mps
+        lp += logpdf(TDist(2.0), (θ[j] - θ_true_mps[j]) / 10.0)
+    end
+    noisy && (lp += σ_sim_noise * randn())
+    return lp
+end
+
+struct MPS
+    N       :: Int
+    χ       :: Int
+    d       :: Int
+    tensors :: Vector{Array{Float64,3}}
+end
+
+function MPS(N::Int, χ::Int, d::Int=2; scale::Float64=0.1)
+    tensors = Vector{Array{Float64,3}}(undef, N)
+    for k in 1:N
+        χl = k == 1 ? 1 : χ
+        χr = k == N ? 1 : χ
+        tensors[k] = scale * randn(χl, d, χr)
+    end
+    return MPS(N, χ, d, tensors)
+end
+
+function mps_param_count(N::Int, χ::Int, d::Int=2)
+    total = 0
+    for k in 1:N
+        χl = k == 1 ? 1 : χ
+        χr = k == N ? 1 : χ
+        total += χl * d * χr
+    end
+    return total
+end
+
+mps_to_vec(mps::MPS) = vcat([vec(t) for t in mps.tensors]...)
+
+function vec_to_mps(v::Vector{Float64}, N::Int, χ::Int, d::Int=2)
+    tensors = Vector{Array{Float64,3}}(undef, N)
+    idx = 1
+    for k in 1:N
+        χl = k == 1 ? 1 : χ
+        χr = k == N ? 1 : χ
+        sz = χl * d * χr
+        tensors[k] = reshape(v[idx:idx+sz-1], χl, d, χr)
+        idx += sz
+    end
+    return MPS(N, χ, d, tensors)
+end
+
+function mps_to_mean_cov(mps::MPS)
+    N, χ, d = mps.N, mps.χ, mps.d
+
+    tensors_lc = deepcopy(mps.tensors)
+    for k in 1:N-1
+        χl = size(tensors_lc[k], 1)
+        χr = size(tensors_lc[k], 3)
+        M  = reshape(tensors_lc[k], χl * d, χr)
+        F  = qr(M)
+        Q  = Matrix(F.Q)
+        R  = Matrix(F.R)
+        r_eff = min(size(Q, 2), size(tensors_lc[k+1], 1))
+        tensors_lc[k]   = reshape(Q[:, 1:r_eff], χl, d, r_eff)
+        χl_next = size(tensors_lc[k+1], 1)
+        χr_next = size(tensors_lc[k+1], 3)
+        A_next  = reshape(tensors_lc[k+1], χl_next, d * χr_next)
+        R_trim  = R[1:r_eff, 1:min(r_eff, size(R,2))]
+        R_pad   = zeros(χl_next, size(R_trim, 2))
+        R_pad[1:size(R_trim,1), :] .= R_trim
+        tensors_lc[k+1] = reshape(R_pad * A_next[1:size(R_pad,2), :],
+                                   χl_next, d, χr_next)
+    end
+
+    μ = zeros(N)
+    for k in 1:N
+        A  = tensors_lc[k]
+        χl = size(A, 1); χr = size(A, 3)
+        n0 = norm(A[:, 1, :]) + 1e-12
+        n1 = norm(A[:, 2, :]) + 1e-12
+        p1 = n1 / (n0 + n1)
+        μ[k] = 2.0 * p1 - 1.0
+    end
+    μ_scaled = 1.0 .+ 0.5 .* μ
+
+    r = min(χ, N)
+    L = zeros(N, r)
+    for k in 1:N
+        A  = mps.tensors[k]
+        χl = size(A, 1); χr = size(A, 3)
+        M  = reshape(A, χl * d, χr)
+        sv = svdvals(M)
+        r_k = min(r, length(sv))
+        L[k, 1:r_k] .= sv[1:r_k]
+    end
+    scale   = max(norm(L), 1e-8)
+    L      ./= scale
+
+    σ_min  = 1e-2
+    σ_diag = fill(σ_min, N)
+    σ_diag[sharp_dims_mps] .= σ_min
+    σ_diag[flat_dims_mps]  .= 0.3
+
+    Σ = Diagonal(σ_diag .^ 2) + L * L'
+    return μ_scaled, Σ
+end
+
+function mps_elbo(v::Vector{Float64}, N::Int, χ::Int;
+                  n_samples::Int=64)
+    mps    = vec_to_mps(v, N, χ)
+    μ, Σ   = mps_to_mean_cov(mps)
+
+    jitter = 1e-6
+    Σ_reg  = Symmetric(Σ + jitter * I)
+    local L_chol
+    while true
+        try
+            L_chol = cholesky(Σ_reg).L
+            break
+        catch
+            jitter *= 10
+            Σ_reg   = Symmetric(Σ + jitter * I)
+            jitter > 1.0 && error("Cholesky failed even with large jitter")
+        end
+    end
+
+    elbo = 0.0
+    for _ in 1:n_samples
+        ε      = randn(N)
+        θ_samp = μ .+ L_chol * ε
+        θ_full = copy(θ_true_mps)
+        θ_full[1:N] .= θ_samp
+        elbo  += logpost_mps(θ_full; noisy=true)
+    end
+    elbo /= n_samples
+
+    elbo += sum(log.(diag(L_chol)))
+
+    return elbo
+end
+
+function golden_section(f, a::Float64, b::Float64; tol::Float64=1e-3)
+    φ  = (sqrt(5) - 1) / 2
+    c  = b - φ * (b - a);  fc = f(c)
+    d  = a + φ * (b - a);  fd = f(d)
+    while (b - a) > tol
+        if fc > fd
+            b, d, fd = d, c, fc
+            c = b - φ*(b-a);  fc = f(c)
+        else
+            a, c, fc = c, d, fd
+            d = a + φ*(b-a);  fd = f(d)
+        end
+    end
+    return fc > fd ? (c, fc) : (d, fd)
+end
+
+function sinusoidal_fit_search(f, lo::Float64, hi::Float64)
+    pts = [lo, (lo+hi)/2, hi]
+    vals = f.(pts)
+    f0, f1, f2 = vals
+    A = (f0 - f2) / 2
+    B = f1 - (f0 + f2) / 2
+    C = (f0 + f2) / 2
+    if abs(A) < 1e-10 && abs(B) < 1e-10
+        mid = (lo + hi) / 2
+        return mid, f(mid)
+    end
+    α_star_unit = atan(B, A)
+    α_star = lo + (α_star_unit / π + 1.0) * (hi - lo) / 2
+    α_star = clamp(α_star, lo, hi)
+    f_star = f(α_star)
+    candidates = [(pts[i], vals[i]) for i in 1:3]
+    push!(candidates, (α_star, f_star))
+    return candidates[argmax(c[2] for c in candidates)]
+end
+
+function adaptive_range(v0::Vector{Float64};
+                        α_min::Float64=0.02,
+                        α_max::Float64=3.0)
+    P    = length(v0)
+    half = clamp(norm(v0) / sqrt(P), α_min, α_max)
+    return -half, half
+end
+
+function mps_bls_es(N::Int, χ::Int;
+                    popsize::Int        = 40,
+                    generations::Int    = 300,
+                    n_elbo_samples::Int = 64,
+                    β::Float64          = 2.0,
+                    σ_mut_init::Float64 = 0.05,
+                    σ_mut_min::Float64  = 0.005,
+                    batch_L::Int        = 8,
+                    patience::Int       = 50,
+                    n_restarts::Int     = 2,
+                    use_sinusoidal::Bool= true)
+
+    P = mps_param_count(N, χ)
+    @printf("BLS-ES  |  N=%d  χ=%d  P=%d params  |  pop=%d  L=%d  samples=%d\n",
+            N, χ, P, popsize, batch_L, n_elbo_samples)
+
+    elbo_fn(v) = mps_elbo(v, N, χ; n_samples=n_elbo_samples)
+
+    pop  = [mps_to_vec(MPS(N, χ; scale=0.1 * (1 + 0.5*randn()))) for _ in 1:popsize]
+    fits = [elbo_fn(p) for p in pop]
+
+    best_val   = maximum(fits)
+    best_vec   = pop[argmax(fits)]
+    history    = Float64[]
+    no_improve = 0
+    total_evals= popsize
+
+    best_mps_tracker = nothing
+
+    for restart in 0:n_restarts
+        restart > 0 && @printf("  ↩  Warm restart %d  (best so far = %.4f)\n",
+                                restart, best_val)
+        if restart > 0
+            for a in 1:popsize
+                if fits[a] < median(fits)
+                    src = argmax(fits)
+                    pop[a]  = best_vec .+ 0.1 * randn(P)
+                    fits[a] = elbo_fn(pop[a])
+                    total_evals += 1
+                end
+            end
+        end
+
+        no_improve_local = 0
+
+        for gen in 1:generations
+            prog     = gen / generations
+            σ_mut    = σ_mut_min + 0.5*(σ_mut_init - σ_mut_min)*(1 + cos(π*prog))
+
+            new_pop  = copy(pop)
+            new_fits = copy(fits)
+
+            for a in 1:popsize
+                v0 = pop[a]
+
+                batch_idx = randperm(P)[1:min(batch_L, P)]
+                s         = zeros(P)
+                s[batch_idx] .= randn(length(batch_idx))
+                s ./= (norm(s) + 1e-12)
+
+                lo, hi = adaptive_range(v0)
+
+                if use_sinusoidal
+                    f_obj = α -> elbo_fn(v0 .+ α .* s)
+                    α_opt, fval = sinusoidal_fit_search(f_obj, lo, hi)
+                    total_evals += 3
+                else
+                    f_obj = α -> elbo_fn(v0 .+ α .* s)
+                    α_opt, fval = golden_section(f_obj, lo, hi; tol=1e-3)
+                    total_evals += 10
+                end
+
+                new_pop[a]  = v0 .+ α_opt .* s
+                new_fits[a] = fval
+            end
+
+            Δf = new_fits .- fits
+            w  = exp.(β .* (Δf .- maximum(Δf)))
+            w ./= sum(w)
+            sel = sample(1:popsize, Weights(w), popsize; replace=true)
+            pop  = [new_pop[i]  for i in sel]
+            fits = [new_fits[i] for i in sel]
+
+            med = median(fits)
+            for a in 1:popsize
+                if fits[a] < med
+                    src = argmax(fits)
+                    pop[a]  = pop[src] .+ σ_mut .* randn(P)
+                    fits[a] = elbo_fn(pop[a])
+                    total_evals += 1
+                end
+            end
+
+            cur_best = maximum(fits)
+            push!(history, cur_best)
+
+            if cur_best > best_val + 1e-6
+                best_val   = cur_best
+                best_vec   = pop[argmax(fits)]
+                no_improve = 0
+                no_improve_local = 0
+            else
+                no_improve       += 1
+                no_improve_local += 1
+            end
+
+            if gen % 10 == 0
+                mps_tmp = vec_to_mps(best_vec, N, χ)
+                μ_tmp, _ = mps_to_mean_cov(mps_tmp)
+                mae_sharp = mean(abs.(μ_tmp[sharp_dims_mps] .- θ_true_mps[sharp_dims_mps]))
+                @printf("Gen %3d | best ELBO = %8.4f | MAE(sharp) = %.4f | σ_mut = %.4f | evals = %d\n",
+                        gen, best_val, mae_sharp, σ_mut, total_evals)
+            end
+
+            no_improve_local >= patience && begin
+                @printf("  Early stop (local) at gen %d\n", gen)
+                break
+            end
+        end
+
+        no_improve >= patience * (n_restarts + 1) && break
+    end
+
+    @printf("\nBLS-ES done | best ELBO = %.4f | total evals ≈ %d\n\n",
+            best_val, total_evals)
+    return best_vec, best_val, history
+end
+
+function bench_bfgs(N::Int, χ::Int; n_elbo_samples::Int=64)
+    v0  = mps_to_vec(MPS(N, χ))
+    obj = v -> -mps_elbo(v, N, χ; n_samples=n_elbo_samples)
+    t0  = time()
+    res = optimize(obj, v0, LBFGS(),
+                   Optim.Options(iterations=1000, show_trace=false,
+                                  g_tol=1e-5, f_tol=1e-8))
+    elapsed = time() - t0
+    best = -Optim.minimum(res)
+    @printf("BFGS    | best ELBO = %.4f | time = %.1fs\n", best, elapsed)
+    return best, elapsed
+end
+
+function bench_cmaes(N::Int, χ::Int;
+                     n_elbo_samples::Int = 64,
+                     max_evals::Int      = 30_000)
+    P   = mps_param_count(N, χ)
+    obj = v -> -mps_elbo(collect(v), N, χ; n_samples=n_elbo_samples)
+    t0  = time()
+    res = bboptimize(obj;
+                     Method       = :xnes,
+                     SearchRange  = (-5.0, 5.0),
+                     NumDimensions= P,
+                     MaxFuncEvals = max_evals,
+                     TraceMode    = :silent)
+    elapsed = time() - t0
+    best = -best_fitness(res)
+    @printf("XNES    | best ELBO = %.4f | time = %.1fs\n", best, elapsed)
+    return best, elapsed
+end
+
+const N_MPS = D_MPS
+const χ_MPS = 4
+
+println("="^65)
+println("BLS-ES (Quantum-Inspired, Improved Implementation)")
+println("="^65)
+t_bls = time()
+best_v, best_elbo, elbo_hist = mps_bls_es(
+    N_MPS, χ_MPS;
+    popsize         = 40,
+    generations     = 300,
+    n_elbo_samples  = 64,
+    β               = 2.0,
+    σ_mut_init      = 0.05,
+    σ_mut_min       = 0.005,
+    batch_L         = 8,
+    patience        = 50,
+    n_restarts      = 2,
+    use_sinusoidal  = true
+)
+t_bls = time() - t_bls
+@printf("BLS-ES  | best ELBO = %.4f | time = %.1fs\n\n", best_elbo, t_bls)
+
+println("="^65)
+println("BFGS Benchmark")
+println("="^65)
+bfgs_elbo,  bfgs_t  = bench_bfgs(N_MPS, χ_MPS; n_elbo_samples=64)
+
+println()
+println("="^65)
+println("XNES Benchmark")
+println("="^65)
+cmaes_elbo, cmaes_t = bench_cmaes(N_MPS, χ_MPS;
+                                   n_elbo_samples=64,
+                                   max_evals=30_000)
+
+println("\n", "="^55)
+println("Benchmark summary")
+println("="^55)
+@printf("%-12s  %12s  %10s\n", "Method", "Best ELBO", "Time (s)")
+println("-"^38)
+@printf("%-12s  %12.4f  %10.1f\n", "BLS-ES",  best_elbo,  t_bls)
+@printf("%-12s  %12.4f  %10.1f\n", "BFGS",    bfgs_elbo,  bfgs_t)
+@printf("%-12s  %12.4f  %10.1f\n", "XNES",    cmaes_elbo, cmaes_t)
+
+best_mps     = vec_to_mps(best_v, N_MPS, χ_MPS)
+μ_opt, Σ_opt = mps_to_mean_cov(best_mps)
+
+println("\nPosterior mean — first 8 dims (sharp):")
+println("-"^50)
+@printf("  %-6s  %-12s  %-12s  %-10s\n", "Dim", "Estimated", "True", "Abs Err")
+for j in 1:8
+    err = abs(μ_opt[j] - θ_true_mps[j])
+    @printf("  θ[%2d]   %12.4f  %12.4f  %10.4f\n",
+            j, μ_opt[j], θ_true_mps[j], err)
+end
+mae_sharp = mean(abs.(μ_opt[sharp_dims_mps] .- θ_true_mps[sharp_dims_mps]))
+mae_flat  = mean(abs.(μ_opt[flat_dims_mps]  .- θ_true_mps[flat_dims_mps]))
+@printf("\n  MAE (sharp dims 1–8):  %.4f\n", mae_sharp)
+@printf("  MAE (flat  dims 9–36): %.4f\n",  mae_flat)
+
+default(fontfamily="Computer Modern", framestyle=:box)
+
+p1 = plot(elbo_hist,
+          xlabel="Generation",
+          ylabel="Best ELBO",
+          title="BLS-ES Convergence\n(D=$N_MPS, χ=$χ_MPS, L=8, pop=40)",
+          lw=2, color=:steelblue, label="BLS-ES",
+          legend=:bottomright)
+hline!(p1, [bfgs_elbo],  label="BFGS",         ls=:dash,    lw=1.5, color=:coral)
+hline!(p1, [cmaes_elbo], label="XNES", ls=:dashdot, lw=1.5, color=:seagreen)
+
+p2 = scatter(sharp_dims_mps, μ_opt[sharp_dims_mps],
+             label="MPS (sharp)", color=:steelblue,
+             marker=:circle, ms=5,
+             xlabel="Dimension", ylabel="θ",
+             title="Posterior Mean vs True θ")
+scatter!(p2, flat_dims_mps, μ_opt[flat_dims_mps],
+         label="MPS (flat)", color=:cornflowerblue, marker=:circle, ms=3, alpha=0.6)
+scatter!(p2, 1:N_MPS, θ_true_mps,
+         label="True θ", color=:black, marker=:x, ms=4)
+
+abs_errs = abs.(μ_opt .- θ_true_mps)
+p3 = bar(1:N_MPS, abs_errs,
+         xlabel="Dimension", ylabel="|μ̂ - θ_true|",
+         title="Per-Dim Absolute Error",
+         color=ifelse.(collect(1:N_MPS) .<= 8, :coral, :lightblue),
+         legend=false)
+hline!(p3, [mae_sharp], ls=:dash, lw=1.5, color=:red, label="MAE sharp")
+
+p4 = bar(["BLS-ES", "BFGS", "XNES"],
+         [best_elbo, bfgs_elbo, cmaes_elbo],
+         ylabel="Best ELBO",
+         title="Method ELBO Comparison",
+         legend=false,
+         color=[:steelblue, :coral, :seagreen])
+
+Σ_diag = diag(Σ_opt)
+p5 = plot(1:N_MPS, Σ_diag,
+          xlabel="Dimension", ylabel="Var(θ_i)",
+          title="Posterior Variance (MPS Σ diagonal)",
+          lw=2, color=:purple, label="Var")
+vspan!(p5, [0.5, 8.5], alpha=0.1, color=:red, label="Sharp dims")
+
+elbo_star = max(best_elbo, bfgs_elbo, cmaes_elbo)
+gaps = elbo_star .- elbo_hist
+gaps = max.(gaps, 1e-8)
+p6 = plot(log10.(gaps),
+          xlabel="Generation", ylabel="log₁₀(ELBO* – ELBO)",
+          title="Convergence Gap (log scale)",
+          lw=2, color=:darkred, label="Gap",
+          legend=:topright)
+
+layout = @layout [a b c; d e f]
+plt = plot(p1, p2, p3, p4, p5, p6,
+           layout=layout,
+           size=(1500, 750),
+           margin=5Plots.mm,
+           titlefontsize=9,
+           guidefontsize=8,
+           tickfontsize=7)
+
+savefig(plt, joinpath(@__DIR__, "..", "results", "mps_variational.png"))
+println("\nSaved results/mps_variational.png")
