@@ -1,0 +1,285 @@
+using Random, Statistics, Printf
+
+const D = 36
+const TRUE_θ = randn(MersenneTwister(42), D)
+
+function synthetic_log_posterior(θ::AbstractVector{<:Real})
+    rng_local = MersenneTwister(hash(θ) % UInt32)
+
+    diff = θ .- TRUE_θ
+    scales = [i <= 10 ? 0.5 : (i <= 25 ? 2.0 : 5.0) for i in 1:D]
+    primary = -0.5 * sum((diff ./ scales) .^ 2)
+
+    diff2 = θ .- (TRUE_θ .+ 3.0)
+    secondary = -0.5 * sum((diff2 ./ (2 .* scales)) .^ 2) - 2.0
+
+    ridge = -0.01 * sum(diff[11:25] .^ 2)
+
+    noise = 0.05 * randn(rng_local)
+
+    lp = log(exp(primary) + exp(secondary)) + ridge + noise
+    return -lp
+end
+
+mutable struct CountedObjective
+    f::Function
+    count::Int
+end
+CountedObjective(f) = CountedObjective(f, 0)
+
+function (co::CountedObjective)(θ)
+    co.count += 1
+    return co.f(θ)
+end
+
+function sinusoidal_minimum(f, x::Vector, d::Vector, r::Real)
+    α1, α2, α3 = -r, 0.0, r
+    f1 = f(x .+ α1 .* d)
+    f2 = f(x .+ α2 .* d)
+    f3 = f(x .+ α3 .* d)
+
+    a = (f2 - (f1 + f3) / 2) / (1 - cos(r))
+    b = (f3 - f1) / (2 * sin(r))
+
+    if abs(a) < 1e-12 && abs(b) < 1e-12
+        return 0.0, f2
+    end
+
+    α_min = atan(-b, -a)
+    α_min = clamp(α_min, -r, r)
+    f_min = f(x .+ α_min .* d)
+    return α_min, f_min
+end
+
+function bls_es(
+    obj,
+    x0::Vector{Float64};
+    n_agents::Int      = 8,
+    L_init::Int        = 3,
+    sync_interval::Int = 45,
+    p_exploration::Float64 = 0.175,
+    p_randomization::Float64 = 0.125,
+    r_init::Float64    = 0.4,
+    patience::Int      = 22,
+    max_evals::Int     = 50_000,
+    rng::AbstractRNG   = MersenneTwister(1),
+)
+    D = length(x0)
+
+    agents  = [x0 .+ r_init .* randn(rng, D) for _ in 1:n_agents]
+    fitness = [obj(a) for a in agents]
+
+    best_idx = argmin(fitness)
+    best_x   = copy(agents[best_idx])
+    best_f   = fitness[best_idx]
+    no_improve = 0
+    iter = 0
+
+    while obj.count < max_evals
+        iter += 1
+        r = r_init * exp(-0.5 * iter / (max_evals / 20))
+
+        for i in 1:n_agents
+            L = max(1, L_init + div(iter, 200))
+            directions = [normalize(randn(rng, D)) for _ in 1:L]
+
+            best_step_f = fitness[i]
+            best_step_x = copy(agents[i])
+
+            for d in directions
+                α, fval = sinusoidal_minimum(obj, agents[i], d, r)
+                if fval < best_step_f
+                    best_step_f = fval
+                    best_step_x = agents[i] .+ α .* d
+                end
+                obj.count >= max_evals && break
+            end
+
+            agents[i]  = best_step_x
+            fitness[i] = best_step_f
+        end
+
+        if iter % sync_interval == 0
+            order = sortperm(fitness)
+            half = div(n_agents, 2)
+            for k in (half+1):n_agents
+                parent = agents[order[rand(rng, 1:half)]]
+                if rand(rng) < p_exploration
+                    agents[order[k]] = parent .+ r .* randn(rng, D)
+                elseif rand(rng) < p_randomization
+                    agents[order[k]] = x0 .+ r_init .* randn(rng, D)
+                else
+                    agents[order[k]] = parent .+ 0.1 .* r .* randn(rng, D)
+                end
+                fitness[order[k]] = obj(agents[order[k]])
+            end
+        end
+
+        cur_best = argmin(fitness)
+        if fitness[cur_best] < best_f - 1e-6
+            best_f = fitness[cur_best]
+            best_x = copy(agents[cur_best])
+            no_improve = 0
+        else
+            no_improve += 1
+        end
+
+        no_improve >= patience * sync_interval && break
+    end
+
+    return best_x, best_f, obj.count
+end
+
+function nelder_mead(
+    obj,
+    x0::Vector{Float64};
+    max_evals::Int = 50_000,
+    tol::Float64   = 1e-6,
+    rng::AbstractRNG = MersenneTwister(2),
+)
+    n = length(x0)
+    simplex = [copy(x0) for _ in 1:(n+1)]
+    step = 0.05
+    for i in 1:n
+        simplex[i+1][i] += step
+    end
+    fvals = [obj(s) for s in simplex]
+
+    α_r, β_e, γ_c, δ_s = 1.0, 2.0, 0.5, 0.5
+
+    while obj.count < max_evals
+        order = sortperm(fvals)
+        simplex = simplex[order]
+        fvals   = fvals[order]
+
+        if maximum(abs.(fvals[end] - fvals[1])) < tol
+            break
+        end
+
+        x_bar = mean(simplex[1:end-1])
+
+        x_r = x_bar .+ α_r .* (x_bar .- simplex[end])
+        f_r = obj(x_r)
+
+        if f_r < fvals[1]
+            x_e = x_bar .+ β_e .* (x_r .- x_bar)
+            f_e = obj(x_e)
+            if f_e < f_r
+                simplex[end] = x_e; fvals[end] = f_e
+            else
+                simplex[end] = x_r; fvals[end] = f_r
+            end
+        elseif f_r < fvals[end-1]
+            simplex[end] = x_r; fvals[end] = f_r
+        else
+            x_c = x_bar .+ γ_c .* (simplex[end] .- x_bar)
+            f_c = obj(x_c)
+            if f_c < fvals[end]
+                simplex[end] = x_c; fvals[end] = f_c
+            else
+                for i in 2:(n+1)
+                    simplex[i] = simplex[1] .+ δ_s .* (simplex[i] .- simplex[1])
+                    fvals[i]   = obj(simplex[i])
+                end
+            end
+        end
+    end
+
+    best = argmin(fvals)
+    return simplex[best], fvals[best], obj.count
+end
+
+function differential_evolution(
+    obj,
+    x0::Vector{Float64};
+    pop_size::Int  = 60,
+    F::Float64     = 0.8,
+    CR::Float64    = 0.9,
+    max_evals::Int = 50_000,
+    bounds::Float64 = 10.0,
+    rng::AbstractRNG = MersenneTwister(3),
+)
+    D = length(x0)
+    pop   = [x0 .+ bounds .* (2 .* rand(rng, D) .- 1) for _ in 1:pop_size]
+    fvals = [obj(p) for p in pop]
+
+    while obj.count < max_evals
+        for i in 1:pop_size
+            idxs = filter(j -> j != i, 1:pop_size)
+            a, b, c = idxs[randperm(rng, length(idxs))[1:3]]
+
+            mutant = pop[a] .+ F .* (pop[b] .- pop[c])
+
+            trial = copy(pop[i])
+            j_rand = rand(rng, 1:D)
+            for j in 1:D
+                if rand(rng) < CR || j == j_rand
+                    trial[j] = mutant[j]
+                end
+            end
+
+            f_trial = obj(trial)
+            if f_trial <= fvals[i]
+                pop[i]   = trial
+                fvals[i] = f_trial
+            end
+
+            obj.count >= max_evals && break
+        end
+    end
+
+    best = argmin(fvals)
+    return pop[best], fvals[best], obj.count
+end
+
+function solution_quality(x_found)
+    return norm(x_found .- TRUE_θ)
+end
+
+function run_benchmark(; n_runs::Int = 10, max_evals::Int = 50_000, seed::Int = 0)
+    println("=" ^ 65)
+    println("  Synthetic benchmark  (D=$D, max_evals=$max_evals)")
+    println("=" ^ 65)
+    println(@sprintf("  %-20s  %8s  %10s  %10s", "Method", "Evals", "Best f", "‖x-x*‖"))
+    println("-" ^ 65)
+
+    results = Dict{String, NamedTuple}()
+
+    for (name, runner) in [
+        ("BLS-ES",             (obj, x0, rng) -> bls_es(obj, x0; max_evals, rng)),
+        ("Nelder-Mead",        (obj, x0, rng) -> nelder_mead(obj, x0; max_evals, rng)),
+        ("Diff. Evolution",    (obj, x0, rng) -> differential_evolution(obj, x0; max_evals, rng)),
+    ]
+        evals_v = Int[]
+        bestf_v = Float64[]
+        dist_v  = Float64[]
+
+        for run in 1:n_runs
+            rng  = MersenneTwister(seed + run * 100)
+            x0   = randn(rng, D)
+            obj  = CountedObjective(synthetic_log_posterior)
+            x_best, f_best, n_evals = runner(obj, x0, rng)
+            push!(evals_v, n_evals)
+            push!(bestf_v, f_best)
+            push!(dist_v,  solution_quality(x_best))
+        end
+
+        med_evals = median(evals_v)
+        med_f     = median(bestf_v)
+        med_dist  = median(dist_v)
+
+        println(@sprintf("  %-20s  %8.0f  %10.4f  %10.4f",
+                         name, med_evals, med_f, med_dist))
+
+        results[name] = (evals=evals_v, bestf=bestf_v, dist=dist_v)
+    end
+
+    println("=" ^ 65)
+    println("\nMedian over $n_runs independent runs from random starts.")
+    println("‖x-x*‖ = Euclidean distance from the true posterior mode.")
+    return results
+end
+
+using LinearAlgebra
+
+results = run_benchmark(n_runs=10, max_evals=50_000)
